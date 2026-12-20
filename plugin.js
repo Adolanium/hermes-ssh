@@ -236,7 +236,7 @@ const state = sdk.atom({
 let context = null;
 let disposed = false;
 let routeVersion = 0;
-let managementRoute = null;
+let managementTarget = null;
 let returnFocus = null;
 
 function ownerKey() {
@@ -251,18 +251,69 @@ function ownerKey() {
 // All operations use stock gateway methods. Users install only this file.
 let platformPromise;
 const endpoint = (m) => JSON.stringify([m.host, m.user, m.port, m.key, m.cwd]);
+// The originating host is the Hermes gateway this window is using now. Look it
+// up per use rather than once at load: a remote gateway usually finishes
+// connecting after Desktop has loaded plugins, and the window can switch
+// machines at any time.
+function managementOwner() {
+  const owner = host.state.focusedSessionOwner?.get();
+  const candidates = [
+    owner?.connectionId,
+    host.state.connectionId?.get(),
+    host.activeConnectionId?.(),
+  ].filter((id, i, all) => id && all.indexOf(id) === i);
+  return {
+    candidates,
+    profile: owner?.profile || host.state.profile?.get() || "default",
+  };
+}
+async function findTarget(owner) {
+  let routes = null;
+  try {
+    if (host.profileRoutes) routes = await host.profileRoutes();
+  } catch {
+    // The Webapp has no connection registry.
+  }
+  // Without a registry, plugins talk to the gateway the window is on, which
+  // is the originating host.
+  if (!routes)
+    return host.request ? { route: null, profile: owner.profile } : null;
+  const matches = routes.filter((r) => r.profile === owner.profile);
+  const route = owner.candidates.length
+    ? owner.candidates
+        .map((id) => matches.find((r) => r.connectionId === id))
+        .find(Boolean)
+    : matches.find((r) => r.primary) || matches[0];
+  return route ? { route, profile: owner.profile } : null;
+}
+function managementHost() {
+  const owner = managementOwner();
+  const key = JSON.stringify(owner);
+  if (managementTarget?.key !== key) {
+    const entry = { key, promise: findTarget(owner).catch(() => null) };
+    // A failed lookup is retried on the next use instead of sticking.
+    entry.promise.then((found) => {
+      if (!found && managementTarget === entry) managementTarget = null;
+    });
+    managementTarget = entry;
+  }
+  return managementTarget.promise;
+}
+const UNREACHABLE =
+  "SSH can't reach the Hermes host this window is using. Wait for it to connect, then try again.";
 async function rpc(method, params = {}) {
-  const route = await managementRoute;
-  if (!route)
-    throw new Error(
-      "Reconnect the originating Hermes host before managing SSH.",
-    );
-  return host.requestProfile(route, method, params, 100000);
+  const target = await managementHost();
+  if (!target) throw new Error(UNREACHABLE);
+  return target.route
+    ? host.requestProfile(target.route, method, params, 100000)
+    : host.request(method, params, 100000);
 }
 async function scope() {
-  const route = await managementRoute;
-  if (!route) throw new Error("The originating Hermes host is unavailable.");
-  return JSON.stringify([route.connectionId, route.targetProfile]);
+  const target = await managementHost();
+  if (!target) throw new Error(UNREACHABLE);
+  return target.route
+    ? JSON.stringify([target.route.connectionId, target.route.targetProfile])
+    : JSON.stringify(["window", target.profile]);
 }
 async function records() {
   return context.storage.get("machines:" + (await scope()), []);
@@ -296,9 +347,21 @@ async function shell(command) {
     );
   return String(r.stdout || "").trim();
 }
+// Remember each host's platform separately: the window may switch between a
+// Windows machine and a remote Linux gateway.
 async function windows() {
-  platformPromise ||= shell("echo %OS%").then((s) => s === "Windows_NT");
-  return platformPromise;
+  const key = await scope();
+  if (platformPromise?.key !== key) {
+    const entry = {
+      key,
+      promise: shell("echo %OS%").then((s) => s === "Windows_NT"),
+    };
+    entry.promise.catch(() => {
+      if (platformPromise === entry) platformPromise = null;
+    });
+    platformPromise = entry;
+  }
+  return platformPromise.promise;
 }
 function quote(value, win) {
   value = String(value);
@@ -543,18 +606,20 @@ async function connect(machine) {
       throw new Error(
         "The active Hermes connection changed. Select the machine again to open it.",
       );
-    const routes = await host.profileRoutes();
-    const connection = (await managementRoute)?.connectionId;
-    const route = routes.find(
-      (r) =>
-        r.profile === ready.profile &&
-        (!connection || r.connectionId === connection),
-    );
-    if (!route)
-      throw new Error(
-        "The SSH profile was created. Restart Hermes Desktop to discover it, then connect again.",
+    const target = await managementHost();
+    if (!target) throw new Error(UNREACHABLE);
+    if (target.route) {
+      const connection = target.route.connectionId;
+      const routes = await host.profileRoutes();
+      const route = routes.find(
+        (r) => r.profile === ready.profile && r.connectionId === connection,
       );
-    host.newChat(route);
+      if (!route)
+        throw new Error(
+          "The SSH profile was created. Restart Hermes Desktop to discover it, then connect again.",
+        );
+      host.newChat(route);
+    } else host.newChat(ready.profile);
     patch({ notice: `Workspace ready on ${machine.name}`, panel: false });
   } catch (e) {
     patch({ error: e.message, notice: "" });
@@ -1458,20 +1523,7 @@ export default {
     disposed = false;
     loadUpdateBackup();
     platformPromise = null;
-    const profile = host.state.profile?.get() || "default";
-    const connection = host.state.connectionId?.get();
-    managementRoute = host.profileRoutes
-      ? host
-          .profileRoutes()
-          .then((routes) =>
-            routes.find(
-              (r) =>
-                r.profile === profile &&
-                (!connection || r.connectionId === connection),
-            ),
-          )
-          .catch(() => null)
-      : Promise.resolve(null);
+    managementTarget = null;
     const contributions = [
       {
         id: "page",
@@ -1498,9 +1550,8 @@ export default {
     ];
     if (
       sdk.COMPOSER_AREAS?.middleware &&
-      host.profileRoutes &&
-      host.requestProfile &&
-      host.newChat
+      host.newChat &&
+      ((host.profileRoutes && host.requestProfile) || host.request)
     ) {
       contributions.push({
         id: "ssh-command",

@@ -62,6 +62,14 @@ Open Hermes Desktop and choose **SSH** in the sidebar. If it is missing, open th
 
 Only `plugin.js` is required. This README is the installation and usage guide.
 
+### Using a remote gateway
+
+Desktop plugins load from the computer running Hermes Desktop, not from the gateway it connects to. When Desktop is connected to a Hermes gateway on another machine, put `plugin.js` in the Desktop plugin folder on your own computer. For a catalog install, use **Install from Git** with the Desktop target checked. A catalog install on the remote machine alone shows the Desktop component as unavailable, and neither the SSH page nor `/ssh` appears.
+
+With a remote gateway, that gateway is the originating host. It runs OpenSSH, so key paths and the SSH agent are the ones on that machine, and new workspaces are created as profiles there.
+
+The browser Webapp loads the Desktop plugins installed on the host that serves it, from that host's `desktop-plugins` folder.
+
 ## Updates
 
 Choose **Check for updates** at the bottom of Connections. It checks the latest stable GitHub release and shows the available version. Choose **Update now** to download and install that verified version, or **Later** to dismiss it. Checking only fetches release metadata; the plugin file is downloaded and replaced after confirmation. Finish any open machine setup before updating.
