@@ -120,8 +120,33 @@ async function replaceMachine(m, expected) {
   await persist([...list.filter((x) => x.id !== m.id), m]);
   return m;
 }
+// Current Hermes runs shell.exec only for a chat: { session_id, command }. Older
+// gateways refuse a session_id, so a refused call is tried once without it.
+const BAD_PARAMS = /invalid[ _]params|extra[ _]forbidden|extra inputs/i;
+async function shellExec(command) {
+  const session_id = host.state.focusedSessionId?.get();
+  if (session_id) {
+    try {
+      return await rpc("shell.exec", { command, session_id });
+    } catch (e) {
+      if (/unsupported_terminal_backend/.test(e?.message))
+        throw new Error(
+          "This chat already works on another machine. Open a chat that runs on the Hermes host itself, then try again.",
+        );
+      if (!BAD_PARAMS.test(e?.message)) throw e;
+    }
+  }
+  try {
+    return await rpc("shell.exec", { command });
+  } catch (e) {
+    if (session_id || !BAD_PARAMS.test(e?.message)) throw e;
+    throw new Error(
+      "This Hermes runs SSH checks only from an open chat. Open a chat with a message in it, then come back and try again.",
+    );
+  }
+}
 async function shell(command) {
-  const r = await rpc("shell.exec", { command });
+  const r = await shellExec(command);
   if (r.code !== 0)
     throw new Error(
       r.stderr ||

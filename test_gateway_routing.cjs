@@ -13,7 +13,7 @@ function atom(value) {
 }
 
 // `routes` is what the app's connection registry holds; null is an app without one.
-function load(file, { routes, connectionId = null }) {
+function load(file, { routes, connectionId = null, sessionId = null, shellExec }) {
   const source = fs.readFileSync(path.join(__dirname, file), 'utf8')
     .replace(/^import .*$/gm, '')
     .replace('export default {', 'const plugin = {')
@@ -21,10 +21,11 @@ function load(file, { routes, connectionId = null }) {
   const world = { routes, calls: [], navigated: [] }
   const reply = (route, method, params) => {
     world.calls.push({ route, method, params })
+    if (shellExec) return shellExec(params)
     return { code: 0, stdout: 'ssh-ed25519 AAAA test' }
   }
   const host = {
-    state: { connectionId: atom(connectionId), profile: atom('default'), focusedSessionOwner: atom(null) },
+    state: { connectionId: atom(connectionId), profile: atom('default'), focusedSessionOwner: atom(null), focusedSessionId: atom(sessionId) },
     profileRoutes: async () => {
       if (!world.routes) throw new Error('Hermes Desktop connection routing unavailable')
       return world.routes
@@ -119,5 +120,41 @@ for (const file of FILES) {
     assert.equal(await app.command({ text: '/ssh' }), null)
     assert.equal(app.state.get().error, '')
     assert.deepEqual(plain(await app.command({ text: 'hello' })), { text: 'hello' })
+  })
+
+  // Hermes 1.0.6 and later: a command runs for one chat.
+  const scoped = params => {
+    if (!params.session_id) throw new Error('invalid_params')
+    return { code: 0, stdout: 'ssh-ed25519 AAAA test' }
+  }
+
+  test(`${file}: shell commands carry the focused chat`, async () => {
+    const app = load(file, { routes: [LOCAL], sessionId: 'chat-1', shellExec: scoped })
+    assert.equal(await app.api('public-key', { path: '/home/me/.ssh/id' }), 'ssh-ed25519 AAAA test')
+    assert.ok(app.world.calls.every(call => call.params.session_id === 'chat-1'))
+  })
+
+  test(`${file}: without a chat the reason is given`, async () => {
+    const app = load(file, { routes: [LOCAL], shellExec: scoped })
+    await assert.rejects(app.api('public-key', { path: '/home/me/.ssh/id' }), /only from an open chat/)
+  })
+
+  test(`${file}: an older gateway that refuses a session is asked without one`, async () => {
+    const app = load(file, { routes: [LOCAL], sessionId: 'chat-1', shellExec: params => {
+      if ('session_id' in params) throw new Error('invalid params: extra_forbidden')
+      return { code: 0, stdout: 'ssh-ed25519 AAAA test' }
+    } })
+    assert.equal(await app.api('public-key', { path: '/home/me/.ssh/id' }), 'ssh-ed25519 AAAA test')
+  })
+
+  test(`${file}: any other refusal is passed on, not retried`, async () => {
+    const app = load(file, { routes: [LOCAL], sessionId: 'chat-1', shellExec: () => { throw new Error('permission_denied') } })
+    await assert.rejects(app.api('public-key', { path: '/home/me/.ssh/id' }), /permission_denied/)
+    assert.equal(app.world.calls.length, 1)
+  })
+
+  test(`${file}: a chat that is itself an SSH workspace is explained`, async () => {
+    const app = load(file, { routes: [LOCAL], sessionId: 'chat-1', shellExec: () => { throw new Error('unsupported_terminal_backend') } })
+    await assert.rejects(app.api('public-key', { path: '/home/me/.ssh/id' }), /already works on another machine/)
   })
 }
