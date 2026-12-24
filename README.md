@@ -175,6 +175,7 @@ Removing a saved machine does not erase its keys, remote files, Hermes profiles,
 - Desktop must expose plugin storage, composer middleware, profile routing, and the stock `shell.exec`, `profiles.create`, and `cli.exec` gateway methods.
 - Username and port are explicit. Existing SSH aliases can be used for the host.
 - Password entry, automatic public-key installation, and a bastion setup wizard are not included.
+- Hermes 1.0.6 and later run the plugin's SSH checks through an open chat. Before testing, creating a key, or connecting, open a chat that has a message in it and runs on the Hermes host itself.
 - Connecting creates a new profile and task. It does not move the current conversation or running processes. Older SSH profiles can be managed through Hermes.
 - Windows paths containing unsupported shell characters are rejected. No universal compatibility with every SSH configuration or server policy is claimed.
 
