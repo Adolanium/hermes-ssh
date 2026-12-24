@@ -18,9 +18,10 @@ function load(file, { routes, connectionId = null, sessionId = null, shellExec }
     .replace(/^import .*$/gm, '')
     .replace('export default {', 'const plugin = {')
     .replace('export const __test', 'const __test')
-  const world = { routes, calls: [], navigated: [] }
+  const world = { routes, calls: [], navigated: [], opened: [] }
   const reply = (route, method, params) => {
     world.calls.push({ route, method, params })
+    if (method === 'profiles.create') { world.created = params.name; return { ok: true } }
     if (shellExec) return shellExec(params)
     return { code: 0, stdout: 'ssh-ed25519 AAAA test' }
   }
@@ -33,7 +34,7 @@ function load(file, { routes, connectionId = null, sessionId = null, shellExec }
     requestProfile: async (route, method, params) => reply(route, method, params),
     request: async (method, params) => reply(null, method, params),
     navigate: to => world.navigated.push(to),
-    newChat: () => {}
+    newChat: route => world.opened.push(route)
   }
   const sdk = {
     host, atom, useValue: store => store.get(),
@@ -156,5 +157,15 @@ for (const file of FILES) {
   test(`${file}: a chat that is itself an SSH workspace is explained`, async () => {
     const app = load(file, { routes: [LOCAL], sessionId: 'chat-1', shellExec: () => { throw new Error('unsupported_terminal_backend') } })
     await assert.rejects(app.api('public-key', { path: '/home/me/.ssh/id' }), /already works on another machine/)
+  })
+
+  test(`${file}: a new workspace opens once the gateway serves its profile`, async () => {
+    const app = load(file, { routes: [LOCAL], sessionId: 'chat-1', shellExec: params => ({ code: 0, stdout: /bash/.test(params.command) ? '/home/pi' : '' }) })
+    const saved = await app.api('save', machine)
+    await app.api('trust', { token: saved.id })
+    setTimeout(() => { app.world.routes = [LOCAL, { ...LOCAL, primary: false, profile: app.world.created }] }, 200)
+    assert.equal(await app.command({ text: '/ssh my-pi' }), null)
+    assert.equal(app.state.get().error, '')
+    assert.deepEqual(app.world.opened.map(route => route.profile), [app.world.created])
   })
 }

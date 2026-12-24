@@ -635,10 +635,23 @@ async function connect(machine) {
     if (!target) throw new Error(UNREACHABLE);
     if (target.route) {
       const connection = target.route.connectionId;
-      const routes = await host.profileRoutes();
-      const route = routes.find(
-        (r) => r.profile === ready.profile && r.connectionId === connection,
-      );
+      const find = async () =>
+        (await host.profileRoutes()).find(
+          (r) => r.profile === ready.profile && r.connectionId === connection,
+        );
+      // A profile made just now can take a while to become reachable: the Webapp
+      // reads which profiles its gateway serves every 30 seconds.
+      let route = await find();
+      const until = Date.now() + 65_000;
+      while (!route && !disposed && origin === ownerKey() && Date.now() < until) {
+        patch({ notice: `Waiting for Hermes to open the ${machine.name} workspace…` });
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        route = await find();
+      }
+      if (origin !== ownerKey())
+        throw new Error(
+          "The active Hermes connection changed. Select the machine again to open it.",
+        );
       if (!route)
         throw new Error(
           "The SSH profile was created. Restart Hermes Desktop to discover it, then connect again.",
