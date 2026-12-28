@@ -68,6 +68,8 @@ Desktop plugins load from the computer running Hermes Desktop, not from the gate
 
 With a remote gateway, that gateway is the originating host. It runs OpenSSH, so key paths and the SSH agent are the ones on that machine, and new workspaces are created as profiles there.
 
+Each SSH operation stays on the gateway, profile, and chat that were in use when it started, even if you move to another chat or gateway while it runs. If that gateway is no longer available, the operation stops instead of continuing on another host.
+
 The browser Webapp loads the Desktop plugins installed on the host that serves it, from that host's `desktop-plugins` folder.
 
 ## Updates
