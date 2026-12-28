@@ -19,115 +19,119 @@ const state = sdk.atom({
 let context = null;
 let disposed = false;
 let routeVersion = 0;
-let managementTarget = null;
 let returnFocus = null;
 
-function ownerKey() {
-  const owner = host.state.focusedSessionOwner?.get();
-  return JSON.stringify(
-    owner || {
-      connectionId: host.state.connectionId?.get(),
-      profile: host.state.profile?.get(),
-    },
-  );
-}
 // All operations use stock gateway methods. Users install only this file.
-let platformPromise;
+let platforms = new Map();
 const endpoint = (m) => JSON.stringify([m.host, m.user, m.port, m.key, m.cwd]);
-// The originating host is the Hermes gateway this window is using now. Look it
-// up per use rather than once at load: a remote gateway usually finishes
-// connecting after Desktop has loaded plugins, and the window can switch
-// machines at any time.
-function managementOwner() {
-  const owner = host.state.focusedSessionOwner?.get();
-  const candidates = [
-    owner?.connectionId,
-    host.state.connectionId?.get(),
-    host.activeConnectionId?.(),
-  ].filter((id, i, all) => id && all.indexOf(id) === i);
-  return {
-    candidates,
-    profile: owner?.profile || host.state.profile?.get() || "default",
-  };
+// The originating host is the Hermes gateway in use when an operation starts. Look
+// it up per operation rather than once at load: a remote gateway usually finishes
+// connecting after Desktop has loaded plugins, and the window can switch machines.
+const UNREACHABLE =
+  "SSH can't reach the Hermes host this window is using. Wait for it to connect, then try again.";
+const ROUTE_GONE =
+  "The Hermes host this SSH operation started on is no longer available, so it stopped. Reconnect to that host, then try again.";
+const sameRoute = (a, b) =>
+  a.connectionId === b.connectionId &&
+  a.profile === b.profile &&
+  a.targetProfile === b.targetProfile;
+// Which gateway host.request reaches right now.
+function windowGateway() {
+  return JSON.stringify([
+    host.state.connectionId?.get() || null,
+    host.activeConnectionId?.() || null,
+    host.state.gatewayProfile?.get() || null,
+  ]);
 }
-async function findTarget(owner) {
+// Bind one SSH operation to the gateway, profile and chat in use when it starts.
+// Focus can move while it runs, so every storage and RPC call takes this binding
+// and none reads focus again. The part before the first await must stay
+// synchronous, and callers must bind before they navigate or wait.
+async function bindOperation() {
+  const owner = host.state.focusedSessionOwner?.get();
+  const sessionId = host.state.focusedSessionId?.get() || null;
+  const windowConnection =
+    host.state.connectionId?.get() || host.activeConnectionId?.() || null;
+  const connectionId = owner?.connectionId || windowConnection;
+  const profile = owner?.profile || host.state.profile?.get() || "default";
+  const gateway = windowGateway();
+  const storage = context?.storage;
+  if (!storage) throw new Error(UNREACHABLE);
   let routes = null;
   try {
     if (host.profileRoutes) routes = await host.profileRoutes();
   } catch {
     // The Webapp has no connection registry.
   }
-  // Without a registry, plugins talk to the gateway the window is on, which
-  // is the originating host.
-  if (!routes)
-    return host.request ? { route: null, profile: owner.profile } : null;
-  const matches = routes.filter((r) => r.profile === owner.profile);
-  const route = owner.candidates.length
-    ? owner.candidates
-        .map((id) => matches.find((r) => r.connectionId === id))
-        .find(Boolean)
-    : matches.find((r) => r.primary) || matches[0];
-  return route ? { route, profile: owner.profile } : null;
-}
-function managementHost() {
-  const owner = managementOwner();
-  const key = JSON.stringify(owner);
-  if (managementTarget?.key !== key) {
-    const entry = { key, promise: findTarget(owner).catch(() => null) };
-    // A failed lookup is retried on the next use instead of sticking.
-    entry.promise.then((found) => {
-      if (!found && managementTarget === entry) managementTarget = null;
-    });
-    managementTarget = entry;
+  if (!routes) {
+    // Without a registry, plugins reach only the gateway the window is on. That
+    // is the originating host unless the chat belongs to another connection.
+    if (!host.request || (windowConnection && connectionId !== windowConnection))
+      throw new Error(UNREACHABLE);
+    const scope = JSON.stringify(["window", profile]);
+    return { route: null, gateway, sessionId, storage, scope, platformKey: scope + gateway };
   }
-  return managementTarget.promise;
+  const matches = routes.filter((r) => r.profile === profile);
+  // Never fall back from a known connection to a different one.
+  const found = connectionId
+    ? matches.find((r) => r.connectionId === connectionId)
+    : matches.find((r) => r.primary) || (matches.length === 1 ? matches[0] : null);
+  if (!found) throw new Error(UNREACHABLE);
+  const route = { ...found };
+  const scope = JSON.stringify([route.connectionId, route.targetProfile]);
+  return { route, gateway, sessionId, storage, scope, platformKey: scope };
 }
-const UNREACHABLE =
-  "SSH can't reach the Hermes host this window is using. Wait for it to connect, then try again.";
-async function rpc(method, params = {}) {
-  const target = await managementHost();
-  if (!target) throw new Error(UNREACHABLE);
-  return target.route
-    ? host.requestProfile(target.route, method, params, 100000)
-    : host.request(method, params, 100000);
+// Stop when the bound route is gone. Returns the current routes, if there are any.
+async function requireRoute(op) {
+  if (disposed) throw new Error(ROUTE_GONE);
+  if (!op.route) {
+    if (windowGateway() !== op.gateway) throw new Error(ROUTE_GONE);
+    return null;
+  }
+  const routes = await host.profileRoutes().catch(() => null);
+  if (disposed || !routes?.some((r) => sameRoute(r, op.route)))
+    throw new Error(ROUTE_GONE);
+  return routes;
 }
-async function scope() {
-  const target = await managementHost();
-  if (!target) throw new Error(UNREACHABLE);
-  return target.route
-    ? JSON.stringify([target.route.connectionId, target.route.targetProfile])
-    : JSON.stringify(["window", target.profile]);
+async function rpc(op, method, params = {}) {
+  if (op.route) {
+    await requireRoute(op);
+    return host.requestProfile(op.route, method, params, 100000);
+  }
+  // host.request uses the window's live gateway, so check it in the same tick.
+  if (disposed || windowGateway() !== op.gateway) throw new Error(ROUTE_GONE);
+  return host.request(method, params, 100000);
 }
-async function records() {
-  return context.storage.get("machines:" + (await scope()), []);
+function records(op) {
+  return op.storage.get("machines:" + op.scope, []);
 }
-async function persist(list) {
-  context.storage.set("machines:" + (await scope()), list);
+function persist(op, list) {
+  op.storage.set("machines:" + op.scope, list);
 }
-async function getMachine(id) {
-  const value = (await records()).find((m) => m.id === id);
+function getMachine(op, id) {
+  const value = records(op).find((m) => m.id === id);
   if (!value)
     throw new Error(
       "Machine no longer exists. Open Connections and select it again.",
     );
   return value;
 }
-async function replaceMachine(m, expected) {
-  const list = await records();
+function replaceMachine(op, m, expected) {
+  const list = records(op);
   const old = list.find((x) => x.id === m.id);
   if (expected && JSON.stringify(old) !== JSON.stringify(expected))
     throw new Error("This connection changed during setup. Select it again.");
-  await persist([...list.filter((x) => x.id !== m.id), m]);
+  persist(op, [...list.filter((x) => x.id !== m.id), m]);
   return m;
 }
 // Current Hermes runs shell.exec only for a chat: { session_id, command }. Older
 // gateways refuse a session_id, so a refused call is tried once without it.
 const BAD_PARAMS = /invalid[ _]params|extra[ _]forbidden|extra inputs/i;
-async function shellExec(command) {
-  const session_id = host.state.focusedSessionId?.get();
+async function shellExec(op, command) {
+  const session_id = op.sessionId;
   if (session_id) {
     try {
-      return await rpc("shell.exec", { command, session_id });
+      return await rpc(op, "shell.exec", { command, session_id });
     } catch (e) {
       if (/unsupported_terminal_backend/.test(e?.message))
         throw new Error(
@@ -137,7 +141,7 @@ async function shellExec(command) {
     }
   }
   try {
-    return await rpc("shell.exec", { command });
+    return await rpc(op, "shell.exec", { command });
   } catch (e) {
     if (session_id || !BAD_PARAMS.test(e?.message)) throw e;
     throw new Error(
@@ -145,8 +149,8 @@ async function shellExec(command) {
     );
   }
 }
-async function shell(command) {
-  const r = await shellExec(command);
+async function shell(op, command) {
+  const r = await shellExec(op, command);
   if (r.code !== 0)
     throw new Error(
       r.stderr ||
@@ -156,20 +160,12 @@ async function shell(command) {
   return String(r.stdout || "").trim();
 }
 // Remember each host's platform separately: the window may switch between a
-// Windows machine and a remote Linux gateway.
-async function windows() {
-  const key = await scope();
-  if (platformPromise?.key !== key) {
-    const entry = {
-      key,
-      promise: shell("echo %OS%").then((s) => s === "Windows_NT"),
-    };
-    entry.promise.catch(() => {
-      if (platformPromise === entry) platformPromise = null;
-    });
-    platformPromise = entry;
-  }
-  return platformPromise.promise;
+// Windows machine and a remote Linux gateway. Only answers are kept, so one
+// operation never waits on another operation's chat.
+async function windows(op) {
+  if (!platforms.has(op.platformKey))
+    platforms.set(op.platformKey, (await shell(op, "echo %OS%")) === "Windows_NT");
+  return platforms.get(op.platformKey);
 }
 function quote(value, win) {
   value = String(value);
@@ -209,12 +205,12 @@ function validateMachine(m) {
     throw new Error("Use an absolute private-key path on the Hermes host.");
   return record;
 }
-async function testConnection(m) {
+async function testConnection(op, m) {
   if (!m.trusted)
     throw new Error(
       "Review first-use host trust and file synchronization before connecting.",
     );
-  const win = await windows();
+  const win = await windows(op);
   const args = [
     "ssh",
     "-T",
@@ -229,7 +225,7 @@ async function testConnection(m) {
   ];
   if (m.key) args.push("-i", m.key);
   args.push("-l", m.user, m.host, "bash", "-c", "pwd");
-  const cwd = await shell(args.map((x) => quote(x, win)).join(" "));
+  const cwd = await shell(op, args.map((x) => quote(x, win)).join(" "));
   if (!cwd.startsWith("/"))
     throw new Error(
       "The remote machine did not return a Bash working directory.",
@@ -238,8 +234,9 @@ async function testConnection(m) {
     m.cwd === "~" ? cwd : m.cwd.startsWith("~/") ? cwd + m.cwd.slice(1) : m.cwd;
   const folderArgs = args.slice(0, -3);
   folderArgs.push("test", "-d", quote(resolved, false), "-a", "-x", quote(resolved, false));
-  await shell(folderArgs.map((x) => quote(x, win)).join(" "));
+  await shell(op, folderArgs.map((x) => quote(x, win)).join(" "));
   return replaceMachine(
+    op,
     {
       ...m,
       last_test: { at: Date.now() / 1000, os: "Bash available", cwd: resolved },
@@ -247,11 +244,13 @@ async function testConnection(m) {
     m,
   );
 }
-async function api(operation, payload = {}) {
+// Pass `op` to run several calls as one operation; without it each call binds its own.
+async function api(operation, payload = {}, op = null) {
+  op ||= await bindOperation();
   if (operation === "list")
-    return { machines: await records(), origin: "the originating Hermes host" };
+    return { machines: records(op), origin: "the originating Hermes host" };
   if (operation === "save") {
-    const list = await records(),
+    const list = records(op),
       old = list.find((x) => x.id === payload.id);
     const clean = validateMachine(payload);
     if (
@@ -265,6 +264,7 @@ async function api(operation, payload = {}) {
       throw new Error("This connection was removed. Add it again.");
     const same = old && endpoint(old) === endpoint(clean);
     return replaceMachine(
+    op,
       {
         ...clean,
         id: old?.id || crypto.randomUUID(),
@@ -275,27 +275,27 @@ async function api(operation, payload = {}) {
     );
   }
   if (operation === "remove") {
-    await persist((await records()).filter((x) => x.id !== payload.id));
+    persist(op, records(op).filter((x) => x.id !== payload.id));
     return {};
   }
   if (operation === "scan") return { token: payload.id, fingerprints: [] };
   if (operation === "trust") {
-    const m = await getMachine(payload.token);
-    return replaceMachine({ ...m, trusted: true }, m);
+    const m = getMachine(op, payload.token);
+    return replaceMachine(op, { ...m, trusted: true }, m);
   }
-  if (operation === "test") return testConnection(await getMachine(payload.id));
+  if (operation === "test") return testConnection(op, getMachine(op, payload.id));
   if (operation === "keys")
     return {
-      keys: context.storage.get("keys:" + (await scope()), []),
+      keys: op.storage.get("keys:" + op.scope, []),
       agent_ready: false,
     };
   if (operation === "public-key") {
-    const win = await windows();
+    const win = await windows(op);
     const path = payload.path;
     if (!path || !/^(\/|[a-zA-Z]:[\\/])/.test(path))
       throw new Error("Enter an absolute key path first.");
     const key = await shell(
-      (win ? "type " : "cat ") + quote(path + ".pub", win),
+      op, (win ? "type " : "cat ") + quote(path + ".pub", win),
     );
     if (!/^(ssh-|ecdsa-)/.test(key) || key.includes("PRIVATE KEY"))
       throw new Error("The matching .pub file is not an SSH public key.");
@@ -304,33 +304,33 @@ async function api(operation, payload = {}) {
   if (operation === "keygen") {
     if (payload.confirm_unencrypted !== true)
       throw new Error("Confirm creation of a key without a passphrase.");
-    const win = await windows();
+    const win = await windows(op);
     const home = await shell(
-      win ? "echo %USERPROFILE%" : "printf '%s' \"$HOME\"",
+      op, win ? "echo %USERPROFILE%" : "printf '%s' \"$HOME\"",
     );
     const folder = home + (win ? "\\.ssh" : "/.ssh");
     const q = quote(folder, win);
-    await shell(win ? `if not exist ${q} mkdir ${q}` : `mkdir -p ${q}`);
+    await shell(op, win ? `if not exist ${q} mkdir ${q}` : `mkdir -p ${q}`);
     const path =
       folder +
       (win ? "\\" : "/") +
       "hermes_desktop_" +
       crypto.randomUUID().replaceAll("-", "").slice(0, 16);
-    await shell(`ssh-keygen -q -t ed25519 -N "" -f ${quote(path, win)}`);
-    const public_key = await api("public-key", { path });
+    await shell(op, `ssh-keygen -q -t ed25519 -N "" -f ${quote(path, win)}`);
+    const public_key = await api("public-key", { path }, op);
     const key = { name: path.split(/[\\/]/).at(-1), path, public_key };
-    const sk = "keys:" + (await scope());
-    context.storage.set(sk, [...context.storage.get(sk, []), key]);
+    const sk = "keys:" + op.scope;
+    op.storage.set(sk, [...op.storage.get(sk, []), key]);
     return key;
   }
   if (operation === "prepare") {
-    const machine = await testConnection(await getMachine(payload.id));
+    const machine = await testConnection(op, getMachine(op, payload.id));
     const profile =
       "ssh-" +
       machine.name.slice(0, 18).toLowerCase() +
       "-" +
       crypto.randomUUID().slice(0, 8);
-    const created = await rpc("profiles.create", {
+    const created = await rpc(op, "profiles.create", {
       name: profile,
       description: `SSH: ${machine.name} (${machine.host})`,
       no_skills: true,
@@ -349,7 +349,7 @@ async function api(operation, payload = {}) {
     };
     // This is a newly created profile. Replace its default terminal section as
     // one mapping before Desktop starts any task on it.
-    const result = await rpc("cli.exec", {
+    const result = await rpc(op, "cli.exec", {
       argv: [
         "--profile",
         profile,
@@ -366,7 +366,7 @@ async function api(operation, payload = {}) {
           result.output ||
           "Workspace configuration failed. The task was not opened.",
       );
-    const current = await getMachine(machine.id);
+    const current = getMachine(op, machine.id);
     if (endpoint(current) !== endpoint(machine))
       throw new Error(
         "The machine changed during connection. Select it again.",
@@ -379,10 +379,10 @@ async function api(operation, payload = {}) {
 function patch(value) {
   if (!disposed) state.set({ ...state.get(), ...value });
 }
-async function refresh() {
+async function refresh(op = null) {
   const version = ++routeVersion;
   try {
-    const data = await api("list");
+    const data = await api("list", {}, op);
     if (version === routeVersion) patch({ ...data, loading: false, error: "" });
   } catch (e) {
     if (version === routeVersion) patch({ loading: false, error: e.message });
@@ -400,41 +400,34 @@ function closePanel() {
     else document.querySelector(".hssh-heading button")?.focus();
   });
 }
-async function connect(machine) {
+async function connect(machine, op = null) {
   if (state.get().busy) return;
-  const origin = ownerKey();
+  // Bind before anything else, so a focus change cannot redirect the operation.
+  const binding = op || bindOperation();
   patch({
     busy: machine.id,
     error: "",
     notice: `Connecting to ${machine.name}…`,
   });
   try {
-    const ready = await api("prepare", { id: machine.id });
-    if (disposed || origin !== ownerKey())
-      throw new Error(
-        "The active Hermes connection changed. Select the machine again to open it.",
+    op = await binding;
+    const ready = await api("prepare", { id: machine.id }, op);
+    const find = async () =>
+      (await requireRoute(op))?.find(
+        (r) =>
+          r.profile === ready.profile &&
+          r.connectionId === op.route.connectionId,
       );
-    const target = await managementHost();
-    if (!target) throw new Error(UNREACHABLE);
-    if (target.route) {
-      const connection = target.route.connectionId;
-      const find = async () =>
-        (await host.profileRoutes()).find(
-          (r) => r.profile === ready.profile && r.connectionId === connection,
-        );
+    let route = await find();
+    if (op.route) {
       // A profile made just now can take a while to become reachable: the Webapp
       // reads which profiles its gateway serves every 30 seconds.
-      let route = await find();
       const until = Date.now() + 65_000;
-      while (!route && !disposed && origin === ownerKey() && Date.now() < until) {
+      while (!route && Date.now() < until) {
         patch({ notice: `Waiting for Hermes to open the ${machine.name} workspace…` });
         await new Promise((resolve) => setTimeout(resolve, 1000));
         route = await find();
       }
-      if (origin !== ownerKey())
-        throw new Error(
-          "The active Hermes connection changed. Select the machine again to open it.",
-        );
       if (!route)
         throw new Error(
           "The SSH profile was created. Restart Hermes Desktop to discover it, then connect again.",
@@ -455,11 +448,15 @@ async function middleware(draft) {
   // Always consume our command, including errors. Throwing middleware is
   // passed to the model by core; a connection failure must not do that.
   try {
+    // Opening the page can move focus, so bind to the chat /ssh was typed in first.
+    const binding = bindOperation();
+    binding.catch(() => {});
     if (draft.attachments?.length)
       throw new Error("Send attachments after opening the SSH workspace.");
     host.navigate(ROUTE);
     const name = (match[1] || "").trim();
-    const data = await api("list");
+    const op = await binding;
+    const data = await api("list", {}, op);
     patch({ ...data, loading: false, error: "" });
     if (!name) {
       patch({ panel: !data.machines.length });
@@ -476,7 +473,7 @@ async function middleware(draft) {
       openPanel(machine);
       return null;
     }
-    await connect(machine);
+    await connect(machine, op);
   } catch (e) {
     patch({ error: e.message, loading: false });
     host.navigate(ROUTE);
@@ -688,8 +685,21 @@ function Setup({ selected, onClose }) {
   const [remove, setRemove] = useState(false);
   const [copied, setCopied] = useState(false);
   const stepFocus = useRef(null);
+  const setupScope = useRef(null);
+  // Each step binds when it starts, so it uses the chat open then. All steps must
+  // stay on the host the setup began on: its key paths mean nothing elsewhere.
+  async function bindStep() {
+    const op = await bindOperation();
+    setupScope.current ||= op.platformKey;
+    if (setupScope.current !== op.platformKey)
+      throw new Error(
+        "This setup started on another Hermes host. Return to a chat on that host, or close setup and start again.",
+      );
+    return op;
+  }
   useEffect(() => {
-    api("keys")
+    bindStep()
+      .then((op) => api("keys", {}, op))
       .then(setKeyInfo)
       .catch(() => {});
   }, []);
@@ -706,10 +716,11 @@ function Setup({ selected, onClose }) {
     };
   }
   async function perform(label, fn) {
+    const binding = bindStep();
     setWorking(label);
     setError("");
     try {
-      await fn();
+      await fn(await binding);
     } catch (e) {
       setError(e.message);
     } finally {
@@ -717,29 +728,29 @@ function Setup({ selected, onClose }) {
     }
   }
   async function save() {
-    await perform("Saving…", async () => {
-      const saved = await api("save", form);
+    await perform("Saving…", async (op) => {
+      const saved = await api("save", form, op);
       setForm(saved);
-      await refresh();
+      await refresh(op);
       if (saved.trusted) {
-        const tested = await api("test", { id: saved.id });
+        const tested = await api("test", { id: saved.id }, op);
         setForm(tested);
         setStage("ready");
-        await refresh();
+        await refresh(op);
       } else {
-        setScan(await api("scan", { id: saved.id }));
+        setScan(await api("scan", { id: saved.id }, op));
         setStage("trust");
       }
     });
   }
   async function trust() {
-    await perform("Testing connection…", async () => {
-      const trusted = await api("trust", { token: scan.token });
+    await perform("Testing connection…", async (op) => {
+      const trusted = await api("trust", { token: scan.token }, op);
       setForm(trusted);
-      const tested = await api("test", { id: trusted.id });
+      const tested = await api("test", { id: trusted.id }, op);
       setForm(tested);
       setStage("ready");
-      await refresh();
+      await refresh(op);
     });
   }
   async function copyKey() {
@@ -856,8 +867,8 @@ function Setup({ selected, onClose }) {
               type: "button",
               className: "hssh-inline-link",
               onClick: () =>
-                perform("Reading public key…", async () => {
-                  setPublicKey(await api("public-key", { path: form.key }));
+                perform("Reading public key…", async (op) => {
+                  setPublicKey(await api("public-key", { path: form.key }, op));
                 }),
               children: "Show public key",
             }),
@@ -874,11 +885,11 @@ function Setup({ selected, onClose }) {
             jsx(Button, {
               disabled: !!working,
               onClick: () =>
-                perform("Creating key…", async () => {
-                  const k = await api("keygen", { confirm_unencrypted: true });
+                perform("Creating key…", async (op) => {
+                  const k = await api("keygen", { confirm_unencrypted: true }, op);
                   setForm({ ...form, key: k.path });
                   setPublicKey(k.public_key);
-                  setKeyInfo(await api("keys"));
+                  setKeyInfo(await api("keys", {}, op));
                   setCreateKey(false);
                 }),
               icon: "key",
@@ -974,11 +985,11 @@ function Setup({ selected, onClose }) {
             disabled: !accepted || !!working,
             onClick: form.trusted
               ? () =>
-                  perform("Testing…", async () => {
-                    const tested = await api("test", { id: form.id });
+                  perform("Testing…", async (op) => {
+                    const tested = await api("test", { id: form.id }, op);
                     setForm(tested);
                     setStage("ready");
-                    await refresh();
+                    await refresh(op);
                   })
               : trust,
             children:
@@ -1119,9 +1130,9 @@ function Setup({ selected, onClose }) {
                           variant: "danger",
                           disabled: !!working,
                           onClick: () =>
-                            perform("Removing…", async () => {
-                              await api("remove", { id: selected.id });
-                              await refresh();
+                            perform("Removing…", async (op) => {
+                              await api("remove", { id: selected.id }, op);
+                              await refresh(op);
                               onClose();
                             }),
                           children: "Remove connection",
@@ -1225,7 +1236,7 @@ function Page() {
                           jsx(Button, {
                             variant: "quiet",
                             icon: "refresh",
-                            onClick: refresh,
+                            onClick: () => refresh(),
                             "aria-label": "Refresh connections",
                           }),
                         ],
@@ -1285,8 +1296,7 @@ export default {
   register(ctx) {
     context = ctx;
     disposed = false;
-    platformPromise = null;
-    managementTarget = null;
+    platforms = new Map();
     const contributions = [
       {
         id: "page",
@@ -1344,6 +1354,7 @@ export const __test = {
   middleware,
   connect,
   api,
+  bindOperation,
   CSS,
   Page,
   Setup,
